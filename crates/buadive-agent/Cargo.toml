@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aura-safety.workspace = true
 buadive-core.workspace = true
 buadive-cursor.workspace = true
 buadive-providers.workspace = true

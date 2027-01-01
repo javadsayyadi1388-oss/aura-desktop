@@ -93,6 +93,10 @@ impl ShotTransform {
 
 #[derive(Clone)]
 pub struct ToolExecutor {
+    /// AURA safety gate: every input tool must hold a permit from here
+    /// before it can reach the OS layer. Default mode is Preview (no real
+    /// input); user-facing entry points select Drive explicitly.
+    pub safety: crate::safety::AuraSafety,
     pub uia: UiaEngine,
     pub cursor: Option<CursorAnimator>,
     pub apps: AppCatalog,
@@ -232,6 +236,7 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
+            safety: crate::safety::AuraSafety::new(),
             uia,
             cursor,
             apps,
@@ -240,6 +245,23 @@ impl ToolExecutor {
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
             last_shot: Arc::new(parking_lot::Mutex::new(None)),
         }
+    }
+
+    /// Explicitly select the AURA safety mode for this executor. Without
+    /// this, the executor stays in Preview and injects no real input.
+    pub fn with_safety_mode(self, mode: crate::safety::SafetyMode) -> Self {
+        self.safety.set_mode(mode);
+        self
+    }
+
+    pub fn safety_mode(&self) -> crate::safety::SafetyMode {
+        self.safety.mode()
+    }
+
+    /// Stop: fence outstanding input permits as stale and release all held
+    /// synthetic inputs.
+    pub fn stop_safety(&self) -> (usize, usize) {
+        self.safety.stop()
     }
 
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
@@ -261,15 +283,29 @@ impl ToolExecutor {
         last_snap: Option<&UiSnapshot>,
         cfg: &AppConfig,
     ) -> Result<ExecutedAction> {
-        self.execute_observed(tool, args, last_snap, cfg, true, None).await
+        self.execute_observed(tool, args, last_snap, cfg, true, None, false).await
+    }
+
+    /// Like [`ToolExecutor::execute`], but the caller has already obtained
+    /// independent user confirmation for this exact action, so an R3/R4
+    /// action may pass the safety gate. Callers must only use this after a
+    /// real confirmation dialog (or an explicit user-invoked sandbox test).
+    pub async fn execute_confirmed(
+        &self,
+        tool: &str,
+        args: &Value,
+        last_snap: Option<&UiSnapshot>,
+        cfg: &AppConfig,
+    ) -> Result<ExecutedAction> {
+        self.execute_observed(tool, args, last_snap, cfg, true, None, true).await
     }
 
     pub(crate) async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
-        observe_after: bool, cancel_hub: Option<SteeringHub>,
+        observe_after: bool, cancel_hub: Option<SteeringHub>, confirmed: bool,
     ) -> Result<ExecutedAction> {
         self.execute_batch_step(
-            tool, args, last_snap, cfg, observe_after, cancel_hub,
+            tool, args, last_snap, cfg, observe_after, cancel_hub, confirmed,
             #[cfg(target_os = "linux")]
             false,
         ).await
@@ -277,7 +313,7 @@ impl ToolExecutor {
 
     pub(crate) async fn execute_batch_step(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
-        observe_after: bool, cancel_hub: Option<SteeringHub>,
+        observe_after: bool, cancel_hub: Option<SteeringHub>, confirmed: bool,
         #[cfg(target_os = "linux")] frame_follows_keys: bool,
     ) -> Result<ExecutedAction> {
         #[cfg(not(target_os = "linux"))]
@@ -296,6 +332,25 @@ impl ToolExecutor {
         };
         #[cfg(target_os = "linux")]
         check_cancel()?;
+        // AURA safety gate: the single choke point for every input tool
+        // (click/type/hotkey/scroll/drag/… and actuating UIA patterns).
+        // Read-only tools need no permit; everything else must be approved
+        // by the gate (Preview injects nothing, R3/R4 need `confirmed`,
+        // Never-Share and the single desktop lease always apply). The
+        // permit is held for the whole action and releases the lease on drop.
+        let approval = self.approval_label(tool, args, last_snap);
+        let mut input_permit = match self
+            .safety
+            .authorize_tool(tool, args, approval.as_deref(), confirmed)
+        {
+            None => None,
+            Some(Ok(permit)) => Some(permit),
+            Some(Err(reason)) => {
+                return Err(anyhow!(
+                    "AURA safety gate blocked '{tool}': {reason}"
+                ));
+            }
+        };
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         #[cfg(target_os = "linux")]
@@ -2871,6 +2926,10 @@ impl ToolExecutor {
                 || dom_watch_hit
                 || dom_changed
                 || cv_saw_change);
+        if let Some(permit) = input_permit.as_mut() {
+            permit.mark_executed();
+            permit.mark_verified(observed_effect);
+        }
 
         Ok(ExecutedAction {
             #[cfg(target_os = "linux")]
@@ -2896,6 +2955,10 @@ impl ToolExecutor {
     }
 
     pub fn focus_hwnd(&self, hwnd: isize) -> Result<()> {
+        let _permit = self
+            .safety
+            .authorize("focus_window", crate::safety::SafetyRisk::R1, false)
+            .map_err(|reason| anyhow!("AURA safety gate blocked 'focus_window': {reason}"))?;
         focus_window_by_hwnd(hwnd)
     }
 

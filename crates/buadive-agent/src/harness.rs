@@ -12,7 +12,7 @@ use buadive_core::{
     CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, RunTrace, SteerEvent,
     SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
-use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
+use buadive_cursor::DiveLensStore;
 use buadive_providers::{
     extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, StreamParseEvent,
     StreamingActionParser, TurnDelta, TurnRequest,
@@ -776,7 +776,7 @@ impl AgentHarness {
             }
             if self.hub.is_cancelled() {
                 let cancel_t0 = Instant::now();
-                let _ = emergency_release_all_inputs();
+                let _ = self.executor.stop_safety();
                 exec_gate.on_cancel();
                 let ack_ms = cancel_t0.elapsed().as_millis() as u64;
                 self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
@@ -806,7 +806,7 @@ impl AgentHarness {
                 match change {
                     Change::Stop => {
                         let cancel_t0 = Instant::now();
-                        let _ = emergency_release_all_inputs();
+                        let _ = self.executor.stop_safety();
                         exec_gate.on_cancel();
                         self.hub.request_cancel();
                         let ack_ms = cancel_t0.elapsed().as_millis() as u64;
@@ -1236,6 +1236,7 @@ impl AgentHarness {
                                         &cfg,
                                         false,
                                         Some(self.hub.clone()),
+                                        false,
                                     )
                                     .await;
                                 final_success = false;
@@ -1277,6 +1278,7 @@ impl AgentHarness {
                                         &cfg,
                                         tool == "click_number",
                                         Some(self.hub.clone()),
+                                        false,
                                     )
                                     .await
                                 {
@@ -1345,7 +1347,7 @@ impl AgentHarness {
                 match &ctrl_decision {
                     ControllerDecision::Stop => {
                         self.hub.request_cancel();
-                        let _ = emergency_release_all_inputs();
+                        let _ = self.executor.stop_safety();
                         final_summary = "Cancelled by user.".into();
                         break;
                     }
@@ -1525,7 +1527,7 @@ impl AgentHarness {
                         biased;
                         _ = self.hub.cancelled() => {
                             let cancel_t0 = Instant::now();
-                            let _ = emergency_release_all_inputs();
+                            let _ = self.executor.stop_safety();
                             exec_gate.on_cancel();
                             let bg_p = providers.clone();
                             let bg_k = cfg.provider.clone();
@@ -1796,6 +1798,7 @@ impl AgentHarness {
                             &cfg,
                             has_trailing || tool == "scroll" || verify_navigation || tool == "toggle",
                             Some(self.hub.clone()),
+                            false,
                         );
                         tokio::pin!(local_exec_fut);
                         loop {
@@ -1803,7 +1806,7 @@ impl AgentHarness {
                                 biased;
                                 _ = self.hub.cancelled() => {
                                     let cancel_t0 = Instant::now();
-                                    let _ = emergency_release_all_inputs();
+                                    let _ = self.executor.stop_safety();
                                     exec_gate.on_cancel();
                                     let ack_ms = cancel_t0.elapsed().as_millis() as u64;
                                     self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
@@ -1816,12 +1819,12 @@ impl AgentHarness {
                                         continue;
                                     }
                                     if let Some(change) = agenda::route(&input, &ev) {
-                                        let _ = emergency_release_all_inputs();
+                                        let _ = self.executor.stop_safety();
                                         transition = Some(change);
                                         continue 'planning;
                                     }
                                     if is_explicit_correction(&ev.text) {
-                                        let _ = emergency_release_all_inputs();
+                                        let _ = self.executor.stop_safety();
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         task_record.ingest_utterance(&input);
                                         recovery_note = format!(
@@ -1897,7 +1900,7 @@ impl AgentHarness {
                             }
                             last_snap = action.new_snapshot;
                             if self.hub.is_cancelled() || action.aborted_by_user {
-                                let _ = emergency_release_all_inputs();
+                                let _ = self.executor.stop_safety();
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
@@ -2111,6 +2114,7 @@ impl AgentHarness {
                     target_hwnd,
                     &self.hub,
                     cursor_ref,
+                    &self.executor.safety,
                     |ply, cell_name, (cx, cy)| {
                         let args = serde_json::json!({"square": cell_name, "x": cx, "y": cy, "ply": ply});
                         live_ref.write().begin_tool("tictactoe_move", &args);
@@ -2193,7 +2197,7 @@ impl AgentHarness {
                             }
                             continue 'planning;
                         }
-                        result = game.play(mv, &self.executor.uia, self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor)) => result,
+                        result = game.play(mv, &self.executor.uia, self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor), &self.executor.safety) => result,
                     };
                     let elapsed = begin.elapsed().as_millis() as u64;
                     match result {
@@ -2753,10 +2757,12 @@ impl AgentHarness {
                                                 let mut all_ok = true;
                                                 let mut last_out = String::new();
                                                 for sa in reflex_steps {
+                                                    let mut confirmed = false;
                                                     if sa.is_consequential && cfg.confirm_dialog_enabled {
                                                         let approved = self.confirm_handler.as_ref().is_some_and(|h| {
                                                             h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
                                                         });
+                                                        confirmed = approved;
                                                         if !approved {
                                                             all_ok = false;
                                                             final_summary = "Action cancelled by user".into();
@@ -2772,6 +2778,7 @@ impl AgentHarness {
                                                             &cfg,
                                                             true,
                                                             Some(self.hub.clone()),
+                                                            confirmed,
                                                         )
                                                         .await
                                                     {
@@ -2827,10 +2834,11 @@ impl AgentHarness {
                                                 }
                                             }
                                             buadive_providers::ReflexDecision::Confirm(sa) => {
-                                                let approved = !cfg.confirm_dialog_enabled
-                                                    || self.confirm_handler.as_ref().is_some_and(|h| {
+                                                let confirmed = cfg.confirm_dialog_enabled
+                                                    && self.confirm_handler.as_ref().is_some_and(|h| {
                                                         h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
                                                     });
+                                                let approved = !cfg.confirm_dialog_enabled || confirmed;
                                                 if approved {
                                                     if let Ok(exec) = self
                                                         .executor
@@ -2841,6 +2849,7 @@ impl AgentHarness {
                                                             &cfg,
                                                             true,
                                                             Some(self.hub.clone()),
+                                                            confirmed,
                                                         )
                                                         .await
                                                     {
@@ -3299,7 +3308,7 @@ impl AgentHarness {
             let turn_res = loop {
                 if self.hub.is_cancelled() {
                     let cancel_t0 = Instant::now();
-                    let _ = emergency_release_all_inputs();
+                    let _ = self.executor.stop_safety();
                     exec_gate.on_cancel();
                     let bg_p = providers.clone();
                     let bg_k = cfg.provider.clone();
@@ -3314,7 +3323,7 @@ impl AgentHarness {
                     biased;
                     _ = self.hub.cancelled() => {
                         let cancel_t0 = Instant::now();
-                        let _ = emergency_release_all_inputs();
+                        let _ = self.executor.stop_safety();
                         exec_gate.on_cancel();
                         let bg_p = providers.clone();
                         let bg_k = cfg.provider.clone();
@@ -3480,6 +3489,7 @@ impl AgentHarness {
                                     &cfg,
                                     !game_direction,
                                     Some(self.hub.clone()),
+                                    false,
                                     #[cfg(target_os = "linux")]
                                     game_direction,
                                 )
@@ -4061,7 +4071,7 @@ impl AgentHarness {
                                 continue;
                             }
                             result = self.executor.execute_observed("wait", &args, last_snap.as_ref(), &cfg,
-                                true, Some(self.hub.clone())) => result,
+                                true, Some(self.hub.clone()), false) => result,
                         };
                         if let Ok(exec) = watched {
                             last_action_report = exec.output;
@@ -5025,6 +5035,7 @@ impl AgentHarness {
                             }
                             Some("Repeat taps on the big cookie while the game responds, until Stop".to_owned())
                         } else { approval };
+                        let mut confirmed = false;
                         if let Some(label) = approval {
                             if let Some(ref handler) = self.confirm_handler {
                                 let h = Arc::clone(handler);
@@ -5041,6 +5052,7 @@ impl AgentHarness {
                                 })
                                 .await
                                 .unwrap_or(false);
+                                confirmed = approved;
                                 if !approved {
                                     verification_state = VerificationState::Blocked;
                                     final_success = false;
@@ -5119,7 +5131,7 @@ impl AgentHarness {
                                     pending_images.clear();
                                     continue 'planning;
                                 }
-                                result = self.executor.repeat_game_click(&input.text, &planned.args, last_snap.as_ref(), &self.hub) => result,
+                                result = self.executor.repeat_game_click(&input.text, &planned.args, last_snap.as_ref(), &self.hub, confirmed) => result,
                             };
                             match repeated {
                                 Some(Ok(n)) => {
@@ -5144,6 +5156,7 @@ impl AgentHarness {
                                 &cfg,
                                 observe_after,
                                 Some(self.hub.clone()),
+                                confirmed,
                                 #[cfg(target_os = "linux")]
                                 (key_frame_batch && idx + 1 < batch_len),
                             );
@@ -5153,7 +5166,7 @@ impl AgentHarness {
                                     biased;
                                     _ = self.hub.cancelled() => {
                                         let cancel_t0 = Instant::now();
-                                        let _ = emergency_release_all_inputs();
+                                        let _ = self.executor.stop_safety();
                                         exec_gate.on_cancel();
                                         let ack_ms = cancel_t0.elapsed().as_millis() as u64;
                                         self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
@@ -5177,12 +5190,12 @@ impl AgentHarness {
                                             continue 'planning;
                                         }
                                         if let Some(change) = agenda::route(&input, &ev) {
-                                            let _ = emergency_release_all_inputs();
+                                            let _ = self.executor.stop_safety();
                                             transition = Some(change);
                                             continue 'planning;
                                         }
                                         if is_explicit_correction(&ev.text) {
-                                            let _ = emergency_release_all_inputs();
+                                            let _ = self.executor.stop_safety();
                                             self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                             recovery_note = format!(
                                                 "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
@@ -5219,7 +5232,7 @@ impl AgentHarness {
                                     )
                                     .await
                                 {
-                                    let _ = emergency_release_all_inputs();
+                                    let _ = self.executor.stop_safety();
                                     aborted = true;
                                     final_summary = "Cancelled by user.".into();
                                     break;
@@ -5368,7 +5381,7 @@ impl AgentHarness {
                                 if !observe_after && !key_frame_batch && needs_input_settle(in_static_canvas, &exec.tool) {
                                     // Retain focus/shortcut barriers, skip them after completed pointer strokes.
                                     tokio::select! {
-                                        _ = self.hub.cancelled() => { let _ = emergency_release_all_inputs(); }
+                                        _ = self.hub.cancelled() => { let _ = self.executor.stop_safety(); }
                                         _ = tokio::time::sleep(Duration::from_millis(30)) => {}
                                     }
                                 }

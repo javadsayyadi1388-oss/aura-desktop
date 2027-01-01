@@ -290,12 +290,13 @@ impl ToolExecutor {
         args: &Value,
         last_snap: Option<&UiSnapshot>,
         hub: &SteeringHub,
+        confirmed: bool,
     ) -> Option<Result<usize>> {
         let snap = last_snap?;
         if !repeat_game_requested(goal) || !repeat_game_target(args, snap) {
             return None;
         }
-        Some(self.run_game_clicks(args, snap, hub).await)
+        Some(self.run_game_clicks(args, snap, hub, confirmed).await)
     }
 
     async fn run_game_clicks(
@@ -303,6 +304,7 @@ impl ToolExecutor {
         args: &Value,
         snap: &UiSnapshot,
         hub: &SteeringHub,
+        confirmed: bool,
     ) -> Result<usize> {
         let mut interrupt = Interrupt::new(hub);
         let (x, y) = game_point(args, snap)?;
@@ -313,11 +315,22 @@ impl ToolExecutor {
             ),
             "Cannot repeat a consequential action"
         );
+        // AURA safety gate: repeated taps only under this permit; a Stop
+        // fences it and the loop re-checks before every tap.
+        let permit = self
+            .safety
+            .authorize("repeat game tap", crate::safety::SafetyRisk::R2, confirmed)
+            .map_err(|reason| {
+                anyhow::anyhow!("AURA safety gate blocked repeat taps: {reason}")
+            })?;
         let mut address = String::new();
         let mut pace = Pace::default();
         let mut count = 0usize;
         loop {
             interrupt.check(hub)?;
+            permit.check().map_err(|reason| {
+                anyhow::anyhow!("AURA safety gate fenced repeat taps: {reason}")
+            })?;
             let mut stalled = false;
             let tap = buadive_cursor::input::independent_score_tap(
                 &snap.window,

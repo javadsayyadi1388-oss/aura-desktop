@@ -211,7 +211,7 @@ pub async fn run_sandbox_deterministic_tests(
     if let Some(eid) = edit_id {
         if let Ok(r) = harness
             .executor
-            .execute(
+            .execute_confirmed(
                 "type_text",
                 &serde_json::json!({ "id": eid, "text": "BUADive Fast", "clear": true }),
                 Some(&current_snap),
@@ -226,7 +226,7 @@ pub async fn run_sandbox_deterministic_tests(
     }
     let _ = harness
         .executor
-        .execute(
+        .execute_confirmed(
             "click",
             &serde_json::json!({ "name": "Submit Query" }),
             Some(&current_snap),
@@ -235,7 +235,7 @@ pub async fn run_sandbox_deterministic_tests(
         .await;
     let _ = harness
         .executor
-        .execute(
+        .execute_confirmed(
             "toggle",
             &serde_json::json!({ "name": "Enable Turbo" }),
             Some(&current_snap),
@@ -244,7 +244,7 @@ pub async fn run_sandbox_deterministic_tests(
         .await;
     let _increment = harness
         .executor
-        .execute(
+        .execute_confirmed(
             "click",
             &serde_json::json!({ "name": "Increment Counter" }),
             Some(&current_snap),
@@ -293,13 +293,22 @@ pub async fn run_sandbox_deterministic_tests(
     let pressed = if let Some(n) = current_snap.find_node(None, Some("Increment Counter")) {
         let (x, y) = n.center();
 
-        harness.executor.execute("click", &serde_json::json!({"x": x, "y": y}),
+        harness.executor.execute_confirmed("click", &serde_json::json!({"x": x, "y": y}),
             Some(&current_snap), cfg).await.is_ok()
     } else { false };
     #[cfg(not(target_os = "linux"))]
     let pressed = current_snap.find_node(None, Some("Increment Counter")).is_some_and(|n| {
         let (x,y) = n.center();
-        buadive_cursor::mouse_click(sandbox.hwnd, x, y, false, false).is_ok()
+        // Direct OS click, but only while holding an AURA gate permit
+        // (explicit user-invoked sandbox test => confirmed).
+        match harness
+            .executor
+            .safety
+            .authorize("sandbox coordinate click", crate::safety::SafetyRisk::R2, true)
+        {
+            Ok(_permit) => buadive_cursor::mouse_click(sandbox.hwnd, x, y, false, false).is_ok(),
+            Err(_) => false,
+        }
     });
     while pressed && begin.elapsed() < Duration::from_millis(350) && sandbox.state().counter <= st.counter {
         tokio::time::sleep(Duration::from_millis(5)).await;

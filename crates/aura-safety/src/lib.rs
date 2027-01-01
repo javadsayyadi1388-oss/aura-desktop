@@ -70,7 +70,7 @@ impl<E: DesktopExecutor> AgentRuntime<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn act(gen: u64, risk: Risk) -> Action { Action { id: 1, generation: gen, risk, label: "click".into(), state: State::Proposed } }
+    fn act(generation: u64, risk: Risk) -> Action { Action { id: 1, generation, risk, label: "click".into(), state: State::Proposed } }
     fn rt(mode: Mode) -> AgentRuntime<FakeExecutor> {
         let mut g = SafetyGate::new(); g.mode = mode;
         AgentRuntime { gate: g, lease: DesktopLease::new(), executor: FakeExecutor::default() }
@@ -100,5 +100,33 @@ mod tests {
         let mut b = act(0, Risk::R0); b.id = 2;
         assert!(r.dispatch(2, &mut b, true, |_| true).is_err()); // lease held
         r.stop(); assert!(r.executor.released);
+    }
+    #[test] fn guide_and_background_block_input() {
+        let mut r = rt(Mode::Guide); let mut a = act(0, Risk::R0);
+        assert!(r.dispatch(1, &mut a, true, |_| true).is_err());
+        assert!(r.executor.executed.is_empty());
+        // Background may do low-risk work but never R3/R4, even confirmed.
+        let mut r = rt(Mode::Background); let mut a = act(0, Risk::R3);
+        assert!(r.dispatch(1, &mut a, true, |_| true).is_err());
+        assert!(r.executor.executed.is_empty());
+        let mut b = act(0, Risk::R1); b.id = 2;
+        assert_eq!(r.dispatch(1, &mut b, false, |_| true), Ok(State::Verified));
+    }
+    #[test] fn stop_fences_stale_actions_and_releases() {
+        let mut r = rt(Mode::Drive); let mut a = act(0, Risk::R1);
+        assert!(r.dispatch(1, &mut a, false, |_| true).is_ok());
+        r.stop();
+        assert!(r.executor.released);
+        // An action proposed before Stop carries the old generation.
+        let mut stale = act(0, Risk::R1); stale.id = 2;
+        assert_eq!(r.dispatch(1, &mut stale, false, |_| true), Err("stale intent generation"));
+        assert_eq!(stale.state, State::Rejected);
+        assert_eq!(r.executor.executed, vec![1]);
+    }
+    #[test] fn rejected_action_never_reaches_executor() {
+        let mut r = rt(Mode::Drive); let mut a = act(0, Risk::R4);
+        assert!(r.dispatch(1, &mut a, false, |_| true).is_err());
+        assert_eq!(a.state, State::Rejected);
+        assert!(r.executor.executed.is_empty());
     }
 }

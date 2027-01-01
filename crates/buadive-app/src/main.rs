@@ -17,7 +17,7 @@ mod voice_route;
 use anyhow::Result;
 use buadive_agent::{
     run_dive_arena, run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case,
-    AgentHarness, TestMode, ToolExecutor,
+    AgentHarness, SafetyMode, TestMode, ToolExecutor,
 };
 use buadive_core::{
     AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SteerEvent, SteerSignal, SteeringHub,
@@ -305,7 +305,7 @@ fn main() -> Result<()> {
                 println!("\n## Dive Arena Live {} Sandbox Fixtures\n", if cfg!(target_os = "linux") { "Desktop" } else { "Win32" });
                 let uia = UiaEngine::start()?;
                 let apps = AppCatalog::new_indexed();
-                let exec = ToolExecutor::new(uia, None, apps);
+                let exec = ToolExecutor::new(uia, None, apps).with_safety_mode(SafetyMode::Drive);
                 let harness = AgentHarness::new(
                     ProviderEngine::new(),
                     exec,
@@ -443,7 +443,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         rt.handle().clone(),
     )
     .ok();
-    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps.clone());
+    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps.clone())
+        .with_safety_mode(SafetyMode::Drive);
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
@@ -810,7 +811,8 @@ async fn run_cli_task(
         None
     };
     let providers = ProviderEngine::new();
-    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps);
+    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps)
+        .with_safety_mode(SafetyMode::Drive);
     let watcher = UiaEventWatcher::start(
         uia,
         hub.clone(),
@@ -1110,7 +1112,7 @@ async fn run_test_suite(
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), false).ok();
     let providers = ProviderEngine::new();
-    let executor = ToolExecutor::new(uia, cursor, apps);
+    let executor = ToolExecutor::new(uia, cursor, apps).with_safety_mode(SafetyMode::Drive);
     let harness = AgentHarness::new(providers.clone(), executor, traces, hub);
 
     let mut results = Vec::new();

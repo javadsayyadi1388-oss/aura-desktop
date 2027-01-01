@@ -8,9 +8,9 @@
 //! and emergency cancellation on every call!
 
 use anyhow::{Context, Result};
-use buadive_agent::ToolExecutor;
+use buadive_agent::{SafetyMode, ToolExecutor};
 use buadive_core::{AppConfig, SteeringHub};
-use buadive_cursor::{emergency_release_all_inputs, AppCatalog, DiveLensStore};
+use buadive_cursor::{AppCatalog, DiveLensStore};
 use buadive_uia::UiaEngine;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -140,7 +140,7 @@ async fn dispatch_tool_call(
     match name {
         "desktop_stop" => {
             hub.request_cancel();
-            let (keys, buttons) = emergency_release_all_inputs();
+            let (keys, buttons) = executor.stop_safety();
             tool_text_result(
                 format!(
                     "Stopped active automation and released {keys} key(s), {buttons} mouse button(s)."
@@ -154,6 +154,7 @@ async fn dispatch_tool_call(
                 "version": env!("CARGO_PKG_VERSION"),
                 "set_of_mark_enabled": cfg.set_of_mark_enabled,
                 "confirm_dialog_enabled": cfg.confirm_dialog_enabled,
+                "aura_safety_mode": format!("{:?}", executor.safety_mode()),
                 "excluded_apps_count": cfg.excluded_apps.len(),
                 "foreground": fg.map(|w| json!({
                     "title": w.title,
@@ -220,6 +221,7 @@ async fn dispatch_tool_call(
             } else {
                 None
             };
+            let mut confirmed = false;
             if let Some(label) = approval {
                 let req = crate::confirm::ConfirmRequest {
                     action: format!("MCP · {tool} \"{label}\""),
@@ -234,6 +236,7 @@ async fn dispatch_tool_call(
                 })
                 .await
                 .unwrap_or(crate::confirm::ConfirmOutcome::Denied);
+                confirmed = outcome != crate::confirm::ConfirmOutcome::Denied;
                 if outcome == crate::confirm::ConfirmOutcome::Denied {
                     return tool_text_result(
                         format!("Blocked: consequential MCP action '{tool}' denied by user."),
@@ -241,10 +244,14 @@ async fn dispatch_tool_call(
                     );
                 }
             }
-            match executor
-                .execute(tool, &tool_args, snap.as_ref(), cfg)
-                .await
-            {
+            let result = if confirmed {
+                executor
+                    .execute_confirmed(tool, &tool_args, snap.as_ref(), cfg)
+                    .await
+            } else {
+                executor.execute(tool, &tool_args, snap.as_ref(), cfg).await
+            };
+            match result {
                 Ok(exec) => tool_text_result(
                     format!("{} ({}ms)\n{}", exec.summary, exec.duration_ms, exec.output),
                     false,
@@ -263,7 +270,7 @@ pub async fn run_stdio_server() -> Result<()> {
     let lens = DiveLensStore::new();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
-    let executor = ToolExecutor::new(uia, None, apps);
+    let executor = ToolExecutor::new(uia, None, apps).with_safety_mode(SafetyMode::Preview);
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -489,7 +496,9 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
     let lens = Arc::new(DiveLensStore::new());
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
-    let executor = Arc::new(ToolExecutor::new(uia, None, apps));
+    let executor = Arc::new(
+        ToolExecutor::new(uia, None, apps).with_safety_mode(SafetyMode::Preview),
+    );
 
     let listener = TcpListener::bind(bind_addr)
         .await

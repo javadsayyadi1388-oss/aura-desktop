@@ -455,6 +455,7 @@ pub async fn play_fast_google_game(
     hwnd: isize,
     hub: &SteeringHub,
     cursor: Option<&CursorAnimator>,
+    safety: &crate::safety::AuraSafety,
     mut on_move: impl FnMut(usize, &str, (i32, i32)),
 ) -> Option<TicTacToeRunResult> {
     let started = Instant::now();
@@ -474,6 +475,19 @@ pub async fn play_fast_google_game(
     }
     let mut state = detected?;
 
+    // AURA safety gate: one permit for the whole game; Preview (or a held
+    // lease) means no click is ever injected.
+    let permit = match safety.authorize("tictactoe click", crate::safety::SafetyRisk::R2, false) {
+        Ok(permit) => permit,
+        Err(reason) => {
+            return Some(TicTacToeRunResult {
+                summary: format!("AURA safety gate blocked Tic-Tac-Toe: {reason}"),
+                moves_played: Vec::new(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                won: false,
+            });
+        }
+    };
     let mut moves_played = Vec::new();
     // Infer our side from current turn parity (X moves first on Google Tic-Tac-Toe)
     let x_cnt = state.board.iter().filter(|&&c| c == Cell::X).count();
@@ -534,6 +548,14 @@ pub async fn play_fast_google_game(
                     won: false,
                 });
             }
+        }
+        if permit.check().is_err() {
+            return Some(TicTacToeRunResult {
+                summary: "Stopped Tic-Tac-Toe: safety gate fenced the game (Stop).".into(),
+                moves_played,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                won: false,
+            });
         }
         if mouse_click(hwnd, cx, cy, false, false).is_err() {
             return None;

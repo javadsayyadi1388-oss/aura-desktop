@@ -178,7 +178,20 @@ impl Game {
         mv: Option<Move>,
         uia: &buadive_uia::UiaEngine,
         cursor: Option<&buadive_cursor::CursorAnimator>,
+        safety: &crate::safety::AuraSafety,
     ) -> Result<(UiSnapshot, Option<bool>)> {
+        // AURA safety gate: taps below only happen under this permit.
+        let permit = if mv.is_some() {
+            Some(
+                safety
+                    .authorize("chess move tap", crate::safety::SafetyRisk::R2, false)
+                    .map_err(|reason| {
+                        anyhow::anyhow!("AURA safety gate blocked chess move: {reason}")
+                    })?,
+            )
+        } else {
+            None
+        };
         let mut expected = self.board.clone();
         let mut required = self.moves.len();
         if let Some(mv) = mv {
@@ -198,6 +211,11 @@ impl Game {
                         c.glide_to(x, y, 55, self.label(mv), true),
                         "Cancelled by user."
                     );
+                }
+                if let Some(permit) = &permit {
+                    permit.check().map_err(|reason| {
+                        anyhow::anyhow!("AURA safety gate fenced chess move: {reason}")
+                    })?;
                 }
                 buadive_cursor::input::window_tap(self.hwnd, x, y)?;
                 tokio::time::sleep(Duration::from_millis(12)).await;
@@ -316,7 +334,8 @@ mod tests {
         let start = Instant::now();
         println!("{} | {:?} | {:?}", game.board, game.rect, mv);
         let before = buadive_cursor::cursor_pos();
-        let result = game.play(mv, &uia, None).await;
+        let safety = crate::safety::AuraSafety::with_mode(crate::safety::SafetyMode::Drive);
+        let result = game.play(mv, &uia, None, &safety).await;
         let after = buadive_cursor::cursor_pos();
         println!(
             "Mouse unchanged: {} {:?} {:?}",

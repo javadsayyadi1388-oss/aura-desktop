@@ -4,7 +4,7 @@
 //! - Safe refusal on unreachable endpoints (zero desktop/tool dispatch)
 #![cfg(any(windows, target_os = "linux"))]
 
-use buadive_agent::{AgentHarness, ToolExecutor};
+use buadive_agent::{AgentHarness, SafetyMode, ToolExecutor};
 use buadive_core::{
     AppConfig, ProviderKind, ReasoningEffort, SteeringHub, TraceEventKind, TraceStore,
     VerificationState,
@@ -672,7 +672,7 @@ async fn steps_run_after(follow_up: &str) -> (usize, String) {
     let providers = ProviderEngine::new();
     let harness = AgentHarness::new(
         providers.clone(),
-        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()).with_safety_mode(SafetyMode::Drive),
         traces.clone(),
         hub.clone(),
     );

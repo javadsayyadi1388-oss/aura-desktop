@@ -304,6 +304,7 @@ pub async fn play(
                             cfg,
                             false,
                             Some(hub.clone()),
+                            false,
                             true,
                         )
                         .await?;

@@ -80,6 +80,7 @@ buadive-cursor = { path = "crates/buadive-cursor" }
 buadive-providers = { path = "crates/buadive-providers" }
 buadive-voice = { path = "crates/buadive-voice" }
 buadive-agent = { path = "crates/buadive-agent" }
+aura-safety = { path = "crates/aura-safety" }
 
 [profile.release]
 opt-level = 3
